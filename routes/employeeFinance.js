@@ -1,5 +1,6 @@
 const express = require('express')
 const { createHash } = require('crypto')
+const cloudinary = require('cloudinary').v2
 const router = express.Router()
 const { pool } = require('../db')
 const { requireModuleAccess } = require('../utils/moduleAccess')
@@ -484,6 +485,7 @@ router.get('/current', requireModuleAccess('transaction.employee'), async (req, 
                 pool.query(`SELECT t."ID" AS id, t."Type" AS type, t."Amount" AS amount,
                     t."Notes" AS notes, t."CreatedAt" AS "createdAt", t."ExpenseTypeId" AS "expenseTypeId",
                     t."CreditTypeId" AS "creditTypeId", t."CreatedBy" AS "createdBy",
+                     t."ImageUrl" AS "imageUrl",
                     e."Name" AS "expenseTypeName", c."Name" AS "creditTypeName",
                     CASE WHEN t."Type"='OWNER_WITHDRAWAL'
                          THEN COALESCE(NULLIF(BTRIM(created_by."Name"),''),created_by."Username",'Owner/Admin')
@@ -792,6 +794,48 @@ function employeeTransactionIdempotency(req) {
     }
 }
 
+// Optional receipt proof. The server uploads the camera image to Cloudinary;
+// PostgreSQL stores only the resulting secure URL in SessionCashTransactions.
+const maxExpenseReceiptBytes = 5 * 1024 * 1024
+function parseExpenseReceipt(receipt) {
+    if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null
+    const mime = String(receipt.mimeType || '').toLowerCase()
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(mime)) return null
+    const encoded = receipt.base64
+    if (typeof encoded !== 'string' || !encoded.length ||
+        encoded.length > Math.ceil(maxExpenseReceiptBytes / 3) * 4 + 4 ||
+        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) return null
+    const bytes = Buffer.from(encoded, 'base64')
+    if (!bytes.length || bytes.length > maxExpenseReceiptBytes) return null
+    const png = bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))
+    const jpeg = bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
+    const webp = bytes.length > 12 && bytes.toString('ascii',0,4) === 'RIFF' && bytes.toString('ascii',8,12) === 'WEBP'
+    if (!(mime === 'image/png' && png || mime === 'image/jpeg' && jpeg || mime === 'image/webp' && webp)) return null
+    return bytes
+}
+
+function uploadExpenseReceiptToCloudinary(buffer, locationId, sessionId) {
+    // cloudinary package reads CLOUDINARY_URL, or the standard
+    // CLOUDINARY_CLOUD_NAME / CLOUDINARY_API_KEY / CLOUDINARY_API_SECRET variables.
+    const config = cloudinary.config()
+    if (!config.cloud_name || !config.api_key || !config.api_secret) {
+        throw new Error('Cloudinary credentials are not configured for expense receipts.')
+    }
+    return new Promise((resolve, reject) => {
+        const stream = cloudinary.uploader.upload_stream({
+            folder: `expense-receipts/location-${locationId}/session-${sessionId}`,
+            resource_type: 'image',
+            overwrite: false,
+            unique_filename: true
+        }, (error, result) => error ? reject(error) : resolve({
+            url: result?.secure_url,
+            publicId: result?.public_id
+        }))
+        stream.on('error', reject)
+        stream.end(buffer)
+    })
+}
+
 router.post('/transaction', requireModuleAccess('transaction.employee'), async (req, res) => {
     const idem = employeeTransactionIdempotency(req)
     if (idem.error) return fail(res, 400, idem.error)
@@ -800,6 +844,10 @@ router.post('/transaction', requireModuleAccess('transaction.employee'), async (
         const amount = money(req.body.amount)
         const type = req.body.type
         if (!amount || !['CASH_RECEIVED', 'EXPENSE'].includes(type)) return fail(res, 400, 'Invalid type or amount.')
+        const receiptProvided = req.body.receipt != null
+        const receiptBytes = receiptProvided && type === 'EXPENSE' ? parseExpenseReceipt(req.body.receipt) : null
+        if (receiptProvided && !receiptBytes)
+            return fail(res, 400, 'Invalid expense receipt. JPEG, PNG or WebP only (maximum 5 MB).')
 
         await client.query('BEGIN')
         const s = await ownSession(client, req, req.body.sessionid, true)
@@ -890,6 +938,15 @@ router.post('/transaction', requireModuleAccess('transaction.employee'), async (
                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
                 [s.LocationId, s.UserId, lenderId, s.ID, inserted.rows[0].ID, loanAction, amount, s.UserId, note(req.body.notes)])
         }
+        if (receiptBytes) {
+            // Do not commit the expense if its requested proof cannot be stored.
+            const uploaded = await uploadExpenseReceiptToCloudinary(receiptBytes, s.LocationId, s.ID)
+            if (!uploaded.url || !/^https:\/\/res\.cloudinary\.com\//.test(uploaded.url))
+                throw new Error('Cloudinary did not return a valid secure image URL.')
+            await client.query(`UPDATE "SessionCashTransactions" SET "ImageUrl"=$1
+                WHERE "ID"=$2 AND "SessionId"=$3 AND "Type"='EXPENSE'`,
+                [uploaded.url, inserted.rows[0].ID, s.ID])
+        }
         const response = { success: true, code: 20000, message: 'Transaction recorded.', data: null }
         if (idem.enabled) {
             await client.query(`
@@ -912,9 +969,76 @@ router.post('/transaction', requireModuleAccess('transaction.employee'), async (
         )
 
         return res.status(200).json(response)
-    } catch (e) { await client.query('ROLLBACK'); console.error('Finance transaction:', e); return fail(res, 500, 'Unable to record transaction.') }
+    } catch (e) { await client.query('ROLLBACK'); console.error('Finance transaction:', e); return fail(res, 500, 'Unable to record transaction or upload receipt photo.') }
     finally { client.release() }
 })
+
+// Admin session close uses the SAME finance closing handlers as the employee.
+// Only the selected active Employee session replaces the signed-in session lookup.
+async function adminSessionForClose(db, req, sessionId, locationId) {
+    if (!isAdmin(req) || !validId(sessionId) || !validId(locationId)) return null
+    if (!(await authorizedLocation(db, req, locationId))) return null
+    const result = await db.query(`
+        SELECT es."ID", es."UserId", es."LocationId", es."ClockIn", es."ClockOut"
+        FROM "EmployeeSession" es
+        JOIN "Users" u ON u."ID"=es."UserId"
+        JOIN "Roles" r ON r."ID"=u."RoleId"
+        WHERE es."ID"=$1 AND es."LocationId"=$2
+          AND LOWER(BTRIM(r."Name"))='employee'
+        FOR UPDATE OF es`, [Number(sessionId), Number(locationId)])
+    return result.rows[0] || null
+}
+
+router.get('/admin/session/:sessionid/close-details',
+    requireModuleAccess(["operations.employee-sessions", "transaction.admin"]),
+    async (req, res) => {
+        try {
+            const sessionId = Number(req.params.sessionid)
+            const locationId = Number(req.query.locationid)
+            if (!isAdmin(req)) return fail(res, 403, 'Admin access required.')
+            if (!validId(sessionId) || !validId(locationId)) return fail(res, 400, 'Valid session and location are required.')
+            if (!(await authorizedLocation(pool, req, locationId))) return fail(res, 403, 'Location access denied.')
+            const result = await pool.query(`
+                SELECT es."ID" AS id, es."SessionNumber" AS "sessionNumber",
+                       es."ClockOut" AS "clockOut", es."UserId" AS "userId"
+                FROM "EmployeeSession" es
+                JOIN "Users" u ON u."ID"=es."UserId"
+                JOIN "Roles" r ON r."ID"=u."RoleId"
+                WHERE es."ID"=$1 AND es."LocationId"=$2
+                  AND LOWER(BTRIM(r."Name"))='employee' LIMIT 1`, [sessionId, locationId])
+            const session = result.rows[0]
+            if (!session) return fail(res, 404, 'Employee session not found.')
+            if (session.clockOut) return fail(res, 409, 'Session already closed.')
+            const [totals, employees, admins] = await Promise.all([
+                pool.query(balanceQuery, [sessionId]),
+                pool.query(`SELECT u."ID" AS id,
+                    COALESCE(NULLIF(BTRIM(u."Name"),''),u."Username",'Employee') AS name
+                    FROM "Users" u JOIN "Roles" r ON r."ID"=u."RoleId"
+                    WHERE u."LocationId"=$1 AND u."ID"<>$2
+                    AND u."IsActive"=true AND LOWER(BTRIM(r."Name"))='employee'
+                    AND EXISTS (SELECT 1 FROM "EmployeeSession" es
+                        WHERE es."UserId"=u."ID" AND es."LocationId"=$1 AND es."ClockOut" IS NULL)
+                    ORDER BY name`, [locationId, Number(session.userId)]),
+                pool.query(`SELECT u."ID" AS id,
+                    COALESCE(NULLIF(BTRIM(u."Name"),''),u."Username",'Admin') AS name
+                    FROM "Users" u JOIN "Roles" r ON r."ID"=u."RoleId"
+                    JOIN "Locations" primary_location ON primary_location."ID"=u."LocationId"
+                    JOIN "Locations" selected_location ON selected_location."ID"=$1
+                    WHERE primary_location."CompanyId"=selected_location."CompanyId"
+                    AND (u."LocationId"=$1 OR EXISTS (SELECT 1 FROM "UserLocationAccess" ula
+                        WHERE ula."UserId"=u."ID" AND ula."LocationId"=$1))
+                    AND COALESCE(u."IsActive",true)=true
+                    AND LOWER(BTRIM(r."Name"))='admin'
+                    ORDER BY name`, [locationId])
+            ])
+            return ok(res, { session, summary: totals.rows[0],
+                recipients: employees.rows, adminRecipients: admins.rows })
+        } catch (e) {
+            console.error('Admin employee session close details:', e)
+            return fail(res, 500, 'Unable to load closing details.')
+        }
+    }
+)
 
 // Atomic closing + handover: never credit recipient until explicit acceptance.
 
@@ -1031,12 +1155,14 @@ router.post('/transfer-to-employee', requireModuleAccess('transaction.employee')
     }
 })
 
-router.post('/handover-and-clockout', requireModuleAccess('transaction.employee'), async (req, res) => {
+async function processHandoverAndClockout(req, res, adminOverride = false) {
     const client = await pool.connect()
     try {
         if (!validId(req.body.touserid)) return fail(res, 400, 'Choose the receiving employee.')
         await client.query('BEGIN')
-        const s = await ownSession(client, req, req.body.sessionid, true)
+        const s = adminOverride
+            ? await adminSessionForClose(client, req, req.params.sessionid, req.body.locationid)
+            : await ownSession(client, req, req.body.sessionid, true)
         if (!s) { await client.query('ROLLBACK'); return fail(res, 403, 'Session access denied.') }
         if (s.ClockOut) { await client.query('ROLLBACK'); return fail(res, 409, 'Session already closed.') }
         const recipient = await client.query(`SELECT u."ID"
@@ -1076,7 +1202,7 @@ router.post('/handover-and-clockout', requireModuleAccess('transaction.employee'
         await client.query(`INSERT INTO "SessionCashClosings"
             ("SessionId","LocationId","ClosingBalance","ActualCash","Variance","HandoverId","ClosedBy")
             VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-            [s.ID, s.LocationId, totals.balance, actualCash, variance, transfer.rows[0].id, s.UserId])
+            [s.ID, s.LocationId, totals.balance, actualCash, variance, transfer.rows[0].id, adminOverride ? Number(req.authUser.id) : s.UserId])
         await client.query(`UPDATE "EmployeeSession" SET "ClockOut"=NOW(),
             "TotalWorkingHours"=ROUND((EXTRACT(EPOCH FROM (NOW()-"ClockIn"))/3600)::numeric,2)
             WHERE "ID"=$1 AND "ClockOut" IS NULL`, [s.ID])
@@ -1101,18 +1227,26 @@ router.post('/handover-and-clockout', requireModuleAccess('transaction.employee'
         return fail(res, 500, 'Unable to complete handover.')
     }
     finally { client.release() }
-})
+}
+
+router.post('/handover-and-clockout', requireModuleAccess('transaction.employee'),
+    (req, res) => processHandoverAndClockout(req, res))
+router.post('/admin/session/:sessionid/handover-and-clockout',
+    requireModuleAccess(["operations.employee-sessions", "transaction.admin"]),
+    (req, res) => processHandoverAndClockout(req, res, true))
 
 // Atomic session closing to Admin custody.
 // This closes the employee session without creating an OWNER_WITHDRAWAL transaction.
-router.post('/close-to-admin-and-clockout', requireModuleAccess('transaction.employee'), async (req, res) => {
+async function processCloseToAdminAndClockout(req, res, adminOverride = false) {
     const client = await pool.connect()
     try {
         if (!validId(req.body.toadminid)) return fail(res, 400, 'Choose the receiving Admin.')
 
         await client.query('BEGIN')
 
-        const s = await ownSession(client, req, req.body.sessionid, true)
+        const s = adminOverride
+            ? await adminSessionForClose(client, req, req.params.sessionid, req.body.locationid)
+            : await ownSession(client, req, req.body.sessionid, true)
         if (!s) {
             await client.query('ROLLBACK')
             return fail(res, 403, 'Session access denied.')
@@ -1177,7 +1311,7 @@ router.post('/close-to-admin-and-clockout', requireModuleAccess('transaction.emp
             INSERT INTO "SessionCashClosings"
                 ("SessionId","LocationId","ClosingBalance","ActualCash","Variance","ClosedBy")
             VALUES ($1,$2,$3,$4,$5,$6)`,
-            [s.ID, s.LocationId, totals.balance, actualCash, variance, s.UserId])
+            [s.ID, s.LocationId, totals.balance, actualCash, variance, adminOverride ? Number(req.authUser.id) : s.UserId])
 
         await client.query('SELECT pg_advisory_xact_lock(80471,$1::integer)', [s.LocationId])
 
@@ -1208,7 +1342,7 @@ router.post('/close-to-admin-and-clockout', requireModuleAccess('transaction.emp
                     s.LocationId,
                     destination.rows[0].ID,
                     actualCash,
-                    s.UserId,
+                    adminOverride ? Number(req.authUser.id) : s.UserId,
                     note(req.body.notes) || `Shift close cash from employee session #${s.ID}`,
                     s.ID
                 ])
@@ -1249,7 +1383,13 @@ router.post('/close-to-admin-and-clockout', requireModuleAccess('transaction.emp
     } finally {
         client.release()
     }
-})
+}
+
+router.post('/close-to-admin-and-clockout', requireModuleAccess('transaction.employee'),
+    (req, res) => processCloseToAdminAndClockout(req, res))
+router.post('/admin/session/:sessionid/close-to-admin-and-clockout',
+    requireModuleAccess(["operations.employee-sessions", "transaction.admin"]),
+    (req, res) => processCloseToAdminAndClockout(req, res, true))
 
 // Only designated recipient, on their own active session, can accept. One accepted transfer = one credit.
 router.post('/handovers/:id/accept', requireModuleAccess('transaction.employee'), async (req, res) => {
@@ -2258,6 +2398,7 @@ router.get('/admin/cash-ledger', requireModuleAccess('transaction.employee'), as
                 e."Amount"::numeric(14,2) AS amount,
                 e."Kind" AS kind,
                 e."Notes" AS notes,
+                es."SessionNumber" AS "sessionNumber",
                 e."CreatedAt" AS "createdAt",
                 et."Name" AS "expenseTypeName",
                 CASE
@@ -2282,8 +2423,22 @@ router.get('/admin/cash-ledger', requireModuleAccess('transaction.employee'), as
                 END AS label
             FROM "LocationCashEntries" e
             LEFT JOIN "ExpenseTypes" et ON et."ID"=e."ExpenseTypeId"
+            -- Resolve the original EmployeeSession ID to the number shown to users.
+            -- New closings have a direct FK; historical opening-bank notes only
+            -- contain the ID, so resolve that ID without altering stored notes.
+            LEFT JOIN "EmployeeSession" es ON es."ID" = COALESCE(
+                CASE WHEN e."Kind"='EMPLOYEE_CASH_TAKEN' THEN e."SessionClosingId" END,
+                CASE WHEN e."Kind" IN ('EMPLOYEE_CASH_TAKEN','EMPLOYEE_SUPPORT')
+                       AND e."Notes" ~* 'employee session #[0-9]+'
+                     THEN substring(e."Notes" from 'employee session #([0-9]+)')::bigint
+                END
+            ) AND es."LocationId"=e."LocationId"
             WHERE e."LocationId"=$1
               AND e."AccountId"=$2
+              -- Hide employee cash movements already included in a Reading Session.
+              -- Other Admin custody entries remain visible; the underlying ledger
+              -- and all balance calculations are unchanged.
+              AND es."ReadingSessionId" IS NULL
               -- Only filter this Admin Transactions display. The live custody
               -- balance still uses the full unfiltered ledger elsewhere.
               AND e."CreatedAt" > COALESCE((

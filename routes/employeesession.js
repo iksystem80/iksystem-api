@@ -874,6 +874,39 @@ router.get(
                     COALESCE(lb.lucky_bird_expenses,0)::double precision AS "luckyBirdExpenses",
                     (COALESCE(c.cash_expenses,0)+COALESCE(r.raffle_expenses,0)+COALESCE(tk.ticket_expenses,0)+COALESCE(bn.bonus_expenses,0)+COALESCE(lb.lucky_bird_expenses,0))::double precision AS "totalExpenses",
 
+                    -- Count actual financial entries, not net amounts. The session
+                    -- must have no Add Bank/other cash entries AND no payout records.
+                    (
+                        COUNT(cm."ID")
+                        + (SELECT COUNT(*) FROM "SessionCashTransactions" sct
+                           WHERE sct."SessionId" = es."ID" AND sct."LocationId" = es."LocationId")
+                        + (SELECT COUNT(*) FROM "Raffles" rr
+                           WHERE rr."EmployeeSessionId" = es."ID" AND rr."Status" = 'WINNER')
+                        + (SELECT COUNT(*) FROM "TicketOuts" tt
+                           WHERE tt."EmployeeSessionId" = es."ID")
+                        + (SELECT COUNT(*) FROM "BonusAwards" bb
+                           WHERE bb."EmployeeSessionId" = es."ID")
+                        + (SELECT COUNT(*) FROM "LuckyBirdAwards" ll
+                           WHERE ll."EmployeeSessionId" = es."ID")
+                    )::integer AS "financialTransactionCount",
+                    -- Deletion is only offered for closed, unpaid, unreconciled
+                    -- sessions without any linked cash or activity records.
+                    (
+                        es."ClockOut" IS NOT NULL
+                        AND es."IsPaid" IS NOT TRUE
+                        AND es."ReadingSessionId" IS NULL
+                        AND COUNT(cm."ID") = 0
+                        AND NOT EXISTS (SELECT 1 FROM "SessionCashTransactions" t WHERE t."SessionId" = es."ID")
+                        AND NOT EXISTS (SELECT 1 FROM "Raffles" r WHERE r."EmployeeSessionId" = es."ID")
+                        AND NOT EXISTS (SELECT 1 FROM "TicketOuts" t WHERE t."EmployeeSessionId" = es."ID")
+                        AND NOT EXISTS (SELECT 1 FROM "BonusAwards" b WHERE b."EmployeeSessionId" = es."ID")
+                        AND NOT EXISTS (SELECT 1 FROM "LuckyBirdAwards" lb WHERE lb."EmployeeSessionId" = es."ID")
+                        AND NOT EXISTS (SELECT 1 FROM "SessionCashClosings" c WHERE c."SessionId" = es."ID")
+                        AND NOT EXISTS (SELECT 1 FROM "SessionCashHandovers" h
+                                        WHERE h."FromSessionId" = es."ID" OR h."ToSessionId" = es."ID")
+                    ) AS "canDeleteSession",
+
+
                     COUNT(cm."ID") FILTER (
                         WHERE NULLIF(BTRIM(COALESCE(cm."ImageUrl", '')), '') IS NOT NULL
                     )::integer AS "photoCount",
@@ -2696,6 +2729,7 @@ router.get('/reports/session/:sessionid/shift', requireModuleAccess(["operations
         const cash = await client.query(`
             SELECT t."ID" AS id, t."Type" AS type, t."Amount"::numeric(14,2) AS amount,
                    t."CreatedAt" AS "eventAt", t."Notes" AS notes,
+                   CASE WHEN t."Type"='EXPENSE' THEN t."ImageUrl" ELSE NULL END AS "imageUrl",
                    t."ExpenseTypeId" AS "expenseTypeId", et."Name" AS "expenseTypeName",
                    t."CreditTypeId" AS "creditTypeId", ct."Name" AS "creditTypeName",
                    t."CreatedBy" AS "createdBy", t."FundingId" AS "fundingId",
@@ -2860,5 +2894,95 @@ router.get('/reports/session/:sessionid/shift', requireModuleAccess(["operations
         return res.status(500).json({ success: false, code: 50000, message: 'Unable to retrieve shift report.' })
     } finally { client.release() }
 })
+
+// ============================================================
+// DELETE AN EMPTY EMPLOYEE SESSION (management only)
+// Does not modify cash records, reconciliations or paid sessions.
+// ============================================================
+router.delete('/reports/session/:sessionid',
+    requireModuleAccess(["operations.employee-sessions", "reports.weekly", "transaction.admin"]),
+    async (req, res) => {
+        const sessionId = Number(req.params.sessionid)
+        const locationId = Number(req.query.locationid)
+        const role = String(req.authUser?.roleName || '').trim().toLowerCase()
+
+        if (!Number.isSafeInteger(sessionId) || sessionId <= 0 ||
+            !Number.isSafeInteger(locationId) || locationId <= 0) {
+            return res.status(400).json({ success: false, code: 40000,
+                message: 'Valid session and location are required.' })
+        }
+        if (!['manager', 'admin', 'owner', 'system admin'].includes(role)) {
+            return res.status(403).json({ success: false, code: 40300,
+                message: 'Only management can delete employee sessions.' })
+        }
+
+        const client = await pool.connect()
+        try {
+            await client.query('BEGIN')
+            // Lock the session row so child rows protected by FKs cannot be
+            // inserted concurrently between the checks and deletion.
+            const found = await client.query(`
+                SELECT es."ID", es."UserId", es."LocationId", es."ClockOut",
+                       es."IsPaid", es."ReadingSessionId", l."CompanyId"
+                FROM "EmployeeSession" es
+                JOIN "Locations" l ON l."ID" = es."LocationId"
+                WHERE es."ID" = $1 AND es."LocationId" = $2
+                FOR UPDATE OF es`, [sessionId, locationId])
+
+            if (!found.rowCount) {
+                await client.query('ROLLBACK')
+                return res.status(404).json({ success: false, code: 40400,
+                    message: 'Session not found.' })
+            }
+            const session = found.rows[0]
+            if (role !== 'system admin' && Number(session.CompanyId) !== Number(req.authUser?.companyId)) {
+                await client.query('ROLLBACK')
+                return res.status(403).json({ success: false, code: 40300,
+                    message: 'Location access denied.' })
+            }
+            if (!session.ClockOut || session.IsPaid || session.ReadingSessionId != null) {
+                await client.query('ROLLBACK')
+                return res.status(409).json({ success: false, code: 40900,
+                    message: 'Active, paid or reconciled sessions cannot be deleted.' })
+            }
+
+            const activity = await client.query(`
+                SELECT (
+                    EXISTS (SELECT 1 FROM "SessionCashTransactions" WHERE "SessionId"=$1)
+                    OR EXISTS (SELECT 1 FROM "CustomerMatch" WHERE "EmployeeSessionId"=$1)
+                    OR EXISTS (SELECT 1 FROM "Raffles" WHERE "EmployeeSessionId"=$1)
+                    OR EXISTS (SELECT 1 FROM "TicketOuts" WHERE "EmployeeSessionId"=$1)
+                    OR EXISTS (SELECT 1 FROM "BonusAwards" WHERE "EmployeeSessionId"=$1)
+                    OR EXISTS (SELECT 1 FROM "LuckyBirdAwards" WHERE "EmployeeSessionId"=$1)
+                    OR EXISTS (SELECT 1 FROM "SessionCashClosings" WHERE "SessionId"=$1)
+                    OR EXISTS (SELECT 1 FROM "SessionCashHandovers" WHERE "FromSessionId"=$1 OR "ToSessionId"=$1)
+                ) AS "hasActivity"`, [sessionId])
+            if (activity.rows[0].hasActivity) {
+                await client.query('ROLLBACK')
+                return res.status(409).json({ success: false, code: 40900,
+                    message: 'This session has financial activity or linked closing records and cannot be deleted.' })
+            }
+
+            await client.query('DELETE FROM "EmployeeSession" WHERE "ID"=$1 AND "LocationId"=$2',
+                [sessionId, locationId])
+            await client.query('COMMIT')
+            emitAppRefresh(locationId, ['employeeSessions'], 'employee-session-deleted', {
+                sessionId, employeeId: Number(session.UserId)
+            })
+            return res.json({ success: true, code: 20000, message: 'Empty session deleted successfully.' })
+        } catch (error) {
+            try { await client.query('ROLLBACK') } catch (_) {}
+            if (error.code === '23503') {
+                return res.status(409).json({ success: false, code: 40900,
+                    message: 'This session is referenced by another record and cannot be deleted.' })
+            }
+            console.error('Delete empty employee session:', error)
+            return res.status(500).json({ success: false, code: 50000,
+                message: 'Unable to delete employee session.' })
+        } finally {
+            client.release()
+        }
+    }
+)
 
 module.exports = router
