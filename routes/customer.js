@@ -485,12 +485,28 @@ module.exports = function (io) {
         requireCustomerUploadLocation,
         async (req, res) => {
             try {
-                const { locationid, page = '1', pageSize = '50', search = '', status = 'all', verification = 'all' } = req.query
+                const { locationid, page = '1', pageSize = '50', search = '', status = 'all', verification = 'all', points = '' } = req.query
                 const currentPage = Number(page)
                 const perPage = Number(pageSize)
                 if (!Number.isSafeInteger(currentPage) || currentPage < 1 ||
                     !Number.isSafeInteger(perPage) || ![25, 50, 100, 200].includes(perPage)) {
                     return res.status(400).json({ success: false, message: 'Invalid pagination parameters.' })
+                }
+
+                // Options come from all customers at this location, not just the current page.
+                const optionsResult = await pool.query(`
+                    SELECT DISTINCT "Points" AS points
+                    FROM "Customer"
+                    WHERE "locationid"=$1 AND "Points" IS NOT NULL
+                    ORDER BY points ASC
+                `, [Number(locationid)])
+                const pointOptions = optionsResult.rows.map(row => Number(row.points))
+
+                const pointValues = String(points).trim()
+                    ? String(points).split(',').map(value => Number(value.trim()))
+                    : []
+                if (pointValues.length > 100 || pointValues.some(value => !Number.isFinite(value) || value < 0 || value > 999999999)) {
+                    return res.status(400).json({ success: false, message: 'Invalid points filter.' })
                 }
 
                 const filters = ['c."locationid" = $1']
@@ -508,6 +524,10 @@ module.exports = function (io) {
                         : verification === 'bypass'
                             ? `c."PhoneVerified" IS NOT TRUE AND LOWER(COALESCE(c."VerificationMethod", '')) = 'bypass'`
                             : `c."PhoneVerified" IS NOT TRUE AND LOWER(COALESCE(c."VerificationMethod", '')) <> 'bypass'`)
+                }
+                if (pointValues.length) {
+                    values.push(pointValues)
+                    filters.push(`c."Points" = ANY($${values.length}::numeric[])`)
                 }
                 if (String(search).trim()) {
                     values.push(`%${String(search).trim()}%`)
@@ -597,6 +617,7 @@ module.exports = function (io) {
                                 'Success!',
                             code: 20000,
                             data: result.rows,
+                            pointOptions,
                             pagination: { page: currentPage, pageSize: perPage, total },
                         })
                 } else {
@@ -608,6 +629,7 @@ module.exports = function (io) {
                                 'there is no customers',
                             code: 20000,
                             data: [],
+                            pointOptions,
                             pagination: { page: currentPage, pageSize: perPage, total }
                         })
                 }
@@ -628,6 +650,87 @@ module.exports = function (io) {
             }
         }
     )
+
+    // ============================================================
+    // BULK UPDATE CUSTOMER POINTS
+    // Includes a read-only preview and a transactionally audited update.
+    // Only changes customers currently holding the selected source values.
+    // ============================================================
+
+    function parseBulkPoints(input) {
+        const items = Array.isArray(input) ? input : String(input ?? '').split(',')
+        if (!items.length || items.length > 100 ||
+            items.some(v => v === '' || v === null || v === undefined || !Number.isFinite(Number(v)) || Number(v) < 0 || Number(v) > 999999999)) return null
+        return [...new Set(items.map(Number))]
+    }
+
+    router.get('/bulkpoints/preview', requireModuleAccess('customers'), requireCustomerUploadLocation,
+        async (req, res) => {
+            const locationId = Number(req.query.locationid)
+            const fromPoints = parseBulkPoints(req.query.fromPoints)
+            const toPoints = Number(req.query.toPoints)
+            if (!Number.isSafeInteger(locationId) || locationId <= 0 || !fromPoints ||
+                req.query.toPoints === undefined || !Number.isSafeInteger(toPoints) || toPoints < 0 || toPoints > 999999999) {
+                return res.status(400).json({ success: false, code: 40000, message: 'Valid source and new points are required.' })
+            }
+            try {
+                const result = await pool.query(`
+                    SELECT COUNT(*)::int AS count FROM "Customer"
+                    WHERE "locationid"=$1 AND "Points" = ANY($2::numeric[]) AND "Points" <> $3
+                `, [locationId, fromPoints, toPoints])
+                return res.json({ success: true, code: 20000, data: { count: result.rows[0].count } })
+            } catch (error) {
+                console.error('Bulk points preview error:', error)
+                return res.status(500).json({ success: false, code: 50000, message: 'Unable to preview points update.' })
+            }
+        })
+
+    router.post('/bulkpoints', requireModuleAccess('customers'), requireCustomerUploadLocation,
+        async (req, res) => {
+            const locationId = Number(req.body?.locationid)
+            const actingUserId = Number(req.authUser?.id)
+            const fromPoints = parseBulkPoints(req.body?.fromPoints)
+            const toPoints = Number(req.body?.toPoints)
+            if (![locationId, actingUserId].every(v => Number.isSafeInteger(v) && v > 0) ||
+                !fromPoints || req.body?.toPoints === null || req.body?.toPoints === undefined || req.body?.toPoints === '' ||
+                !Number.isSafeInteger(toPoints) || toPoints < 0 || toPoints > 999999999) {
+                return res.status(400).json({ success: false, code: 40000, message: 'Valid source and new points are required.' })
+            }
+            const client = await pool.connect()
+            try {
+                await client.query('BEGIN')
+                // Lock matched customers so the old values logged remain accurate.
+                const matched = await client.query(`
+                    SELECT "ID", "Points" FROM "Customer"
+                    WHERE "locationid"=$1 AND "Points" = ANY($2::numeric[]) AND "Points" <> $3
+                    FOR UPDATE
+                `, [locationId, fromPoints, toPoints])
+                if (matched.rowCount) {
+                    const ids = matched.rows.map(row => row.ID)
+                    await client.query(`
+                        UPDATE "Customer" SET "Points"=$1
+                        WHERE "locationid"=$2 AND "ID"=ANY($3::bigint[])
+                    `, [toPoints, locationId, ids])
+                    // One log entry per customer, retaining their actual old value.
+                    await client.query(`
+                        INSERT INTO "CustomerLog"
+                        ("CustomerID", "UserID", "LogType", "OldValue", "NewValue", "Description", "DateCreated")
+                        SELECT old.id, $1, 'POINTS', old.points::text, $2::text,
+                               CONCAT('User ', $1, ' bulk updated customer points from ', old.points, ' to ', $2), NOW()
+                        FROM UNNEST($3::bigint[], $4::numeric[]) AS old(id, points)
+                    `, [actingUserId, toPoints, ids, matched.rows.map(row => row.Points)])
+                }
+                await client.query('COMMIT')
+                return res.json({ success: true, code: 20000,
+                    message: 'Customer points updated successfully.', data: { updated: matched.rowCount } })
+            } catch (error) {
+                try { await client.query('ROLLBACK') } catch (_) {}
+                console.error('Bulk points update error:', error)
+                return res.status(500).json({ success: false, code: 50000, message: 'Unable to update customer points.' })
+            } finally {
+                client.release()
+            }
+        })
 
     // ============================================================
     // GET CUSTOMER BY ID
@@ -927,6 +1030,7 @@ module.exports = function (io) {
                             "IsBlacklist" AS isblacklist,
                             "PhoneVerified" AS phoneverified,
                             "VerificationMethod" AS verificationmethod,
+                            COALESCE("Points",0) AS "matchPoints",
                             "Embedding" <-> $1::vector AS distance
 
                         FROM "Customer"
@@ -1033,7 +1137,8 @@ module.exports = function (io) {
                             "IsActive" AS isactive,
                             "IsBlacklist" AS isblacklist,
                             "PhoneVerified" AS phoneverified,
-                            "VerificationMethod" AS verificationmethod
+                            "VerificationMethod" AS verificationmethod,
+                            COALESCE("Points",0) AS "matchPoints"
 
                         FROM "Customer"
 
@@ -1176,6 +1281,7 @@ module.exports = function (io) {
                             isPromotionAllowed: locationResult.rows[0]?.isPromotionAllowed === true,
                             locationname: locationResult.rows[0]?.name || 'this location',
                             checkinid: savedCheckin.rows[0].ID,
+                            matchPoints: Math.max(0, Number(customer.matchPoints || 0)),
                         },
                     })
 
@@ -1202,6 +1308,73 @@ module.exports = function (io) {
         }
     )
 
+
+    // Save a tablet customer's requested Match amount against their fresh check-in.
+    // This is only a request: no Customer.Points deduction or CustomerMatch award.
+    router.post('/checkin/selected-match', requireModuleAccess('checkin'),
+        requireCustomerUploadLocation, async (req, res) => {
+            const customerId = Number(req.body?.customerid)
+            const locationId = Number(req.body?.locationid)
+            const checkinId = Number(req.body?.checkinid)
+            const selected = req.body?.selectedmatchamount
+            const amount = Number(selected)
+            if (![customerId, locationId, checkinId].every(n => Number.isSafeInteger(n) && n > 0) ||
+                selected === null || selected === undefined || selected === '' ||
+                !Number.isSafeInteger(amount) || amount < 0) {
+                return res.status(400).json({ success: false, code: 40000,
+                    message: 'Valid check-in and nonnegative whole-number Match amount are required.' })
+            }
+
+            const client = await pool.connect()
+            try {
+                await client.query('BEGIN')
+                const record = await client.query(`
+                    SELECT ci."SelectedMatchAmount" AS "selectedMatchAmount",
+                           GREATEST(COALESCE(c."Points",0),0) AS "availablePoints"
+                    FROM "CheckIn" ci
+                    JOIN "Customer" c ON c."ID"=ci."CustomerId" AND c.locationid=ci."LocationId"
+                    WHERE ci."ID"=$1 AND ci."CustomerId"=$2 AND ci."LocationId"=$3
+                      AND ci."CheckInDate" >= NOW() - INTERVAL '10 minutes'
+                      AND ci."CheckOutDate" IS NULL
+                      AND COALESCE(c."IsActive",false)=true
+                      AND COALESCE(c."IsBlacklist",false)=false
+                    FOR UPDATE OF ci, c
+                `, [checkinId, customerId, locationId])
+                if (!record.rowCount) {
+                    await client.query('ROLLBACK')
+                    return res.status(403).json({ success: false, code: 40300,
+                        message: 'A recent active check-in is required to select Match.' })
+                }
+                if (record.rows[0].selectedMatchAmount !== null) {
+                    await client.query('ROLLBACK')
+                    return res.status(409).json({ success: false, code: 40900,
+                        message: 'Match amount has already been selected for this check-in.' })
+                }
+                const limit = Number(record.rows[0].availablePoints)
+                if (amount > limit) {
+                    await client.query('ROLLBACK')
+                    return res.status(400).json({ success: false, code: 40000,
+                        message: `Match amount cannot exceed ${limit} assigned points.`,
+                        data: { matchPoints: limit } })
+                }
+                await client.query(`
+                    UPDATE "CheckIn" SET "SelectedMatchAmount"=$1
+                    WHERE "ID"=$2 AND "CustomerId"=$3 AND "LocationId"=$4
+                      AND "SelectedMatchAmount" IS NULL
+                `, [amount, checkinId, customerId, locationId])
+                await client.query('COMMIT')
+                return res.json({ success: true, code: 20000,
+                    message: 'Match selection saved.',
+                    data: { checkinid: checkinId, selectedMatchAmount: amount, matchPoints: limit } })
+            } catch (error) {
+                try { await client.query('ROLLBACK') } catch (_) {}
+                console.error('Tablet Match selection error:', error)
+                return res.status(500).json({ success: false, code: 50000,
+                    message: 'Unable to save Match selection.' })
+            } finally {
+                client.release()
+            }
+        })
 
     // Record a tablet customer's explicit, location-specific marketing choice.
     // A fresh check-in is required; phone verification alone never grants consent.
@@ -1457,6 +1630,9 @@ module.exports = function (io) {
 
                             ck."ID"
                                 AS checkinid,
+
+                            ck."SelectedMatchAmount"
+                                AS "selectedMatchAmount",
 
                             TO_CHAR(
                                 ck."CheckInDate",
@@ -1763,6 +1939,16 @@ module.exports = function (io) {
                 const checkinId = Number(mycustomer.checkinid)
                 const locationId = Number(mycustomer.locationid)
                 const employeeId = Number(req.authUser?.id)
+                // Value confirmed by the employee in Assign Machine (including zero).
+                const requestedMatchAmount = mycustomer.selectedmatchamount
+                const assignedMatchAmount = Number(requestedMatchAmount)
+
+                if (requestedMatchAmount === null || requestedMatchAmount === undefined ||
+                    requestedMatchAmount === '' || !Number.isSafeInteger(assignedMatchAmount) ||
+                    assignedMatchAmount < 0) {
+                    return res.status(400).json({ success: false, code: 40000,
+                        message: 'Enter a valid nonnegative whole-number Match amount.' })
+                }
 
                 if (!req.file) return res.status(400).json({ success: false, message: 'Customer photo is required.', code: 40000 })
                 if (![customerId, machineId, checkinId, locationId, employeeId].every(v => Number.isInteger(v) && v > 0))
@@ -1792,15 +1978,15 @@ module.exports = function (io) {
                       AND ck."LocationId"=$3
                       AND c."locationid"=$3
                     LIMIT 1
-                    FOR UPDATE OF c`, [checkinId, machineId, locationId, customerId])
+                    FOR UPDATE OF ck, c`, [checkinId, machineId, locationId, customerId])
 
                 if (!validAssignment.rowCount) {
                     await client.query('ROLLBACK')
                     return res.status(400).json({ success: false, message: 'Customer, check-in or machine is not valid for this location.', code: 40000 })
                 }
 
-                const points = Number(validAssignment.rows[0].points)
-                if (!Number.isFinite(points) || points < 0) {
+                const availablePoints = Number(validAssignment.rows[0].points)
+                if (!Number.isFinite(availablePoints) || availablePoints < 0) {
                     await client.query('ROLLBACK')
                     return res.status(409).json({
                         success: false,
@@ -1808,6 +1994,14 @@ module.exports = function (io) {
                         code: 40900
                     })
                 }
+                if (assignedMatchAmount > availablePoints) {
+                    await client.query('ROLLBACK')
+                    return res.status(400).json({
+                        success: false, code: 40000,
+                        message: `Match Points cannot exceed ${availablePoints} available points.`
+                    })
+                }
+                const points = assignedMatchAmount
 
                 const matchEligibility = await checkMatchEligibility(client, {
                     customerId,
@@ -1829,16 +2023,54 @@ module.exports = function (io) {
                 await client.query(`
                     UPDATE "CheckIn"
                     SET "Status"=true, "ApprovedBy"=$1, "ApprovedDate"=NOW()
-                    WHERE "ID"=$2`, [employeeId, checkinId])
+                    WHERE "ID"=$2 AND "CustomerId"=$3 AND "LocationId"=$4`,
+                    [employeeId, checkinId, customerId, locationId])
 
-                await client.query(`
+                const matchInsert = await client.query(`
                     INSERT INTO public."CustomerMatch"
                     ("CustomerId","MachineId","Points","DateAssign","ImageUrl","AssignedBy","LocationId","CheckinId","EmployeeSessionId","IsExtraMatch")
-                    VALUES ($1,$2,$3,NOW(),$4,$5,$6,$7,$8,false)`,
+                    VALUES ($1,$2,$3,NOW(),$4,$5,$6,$7,$8,false)
+                    RETURNING "ID"`,
                     [customerId, machineId, points, imageResult.secure_url, employeeId, locationId, checkinId, sessionResult.rows[0].ID])
 
                 await client.query('COMMIT')
-                return res.status(200).json({ success: true, message: 'Machine assigned successfully!', code: 20000 })
+
+                // Printing is a post-commit side effect. A printer/settings problem must
+                // never undo an assignment that has already been saved.
+                let printReceipts = []
+                try {
+                    const printData = await pool.query(`
+                        SELECT r."ID" AS id, r."Name" AS name, r."Fields" AS fields,
+                               r."Footer" AS footer, r."PaperWidth" AS "paperWidth",
+                               l.name AS "locationName",
+                               CONCAT_WS(' ', c."Firstname", c."Lastname") AS "customerName",
+                               c."Phone" AS phone, m."MachineNumber"::text AS "machineNumber",
+                               u."Name" AS "employeeName", cm."Points" AS points,
+                               ck."CheckInDate" AS "checkInDate", cm."DateAssign" AS "assignedAt"
+                        FROM "MachineReceiptSettings" r
+                        JOIN "Locations" l ON l."ID"=r."LocationId"
+                        JOIN "CustomerMatch" cm ON cm."ID"=$2 AND cm."LocationId"=r."LocationId"
+                        JOIN "Customer" c ON c."ID"=cm."CustomerId" AND c.locationid=r."LocationId"
+                        JOIN "Machines" m ON m."ID"=cm."MachineId"
+                        JOIN "CheckIn" ck ON ck."ID"=cm."CheckinId"
+                        LEFT JOIN "Users" u ON u."ID"=cm."AssignedBy"
+                        WHERE r."LocationId"=$1 AND r."IsEnabled"=true
+                        ORDER BY r."PrintOrder", r."ID"
+                    `, [locationId, matchInsert.rows[0].ID])
+                    printReceipts = printData.rows.map(row => ({
+                        id: row.id, name: row.name, fields: row.fields,
+                        footer: row.footer, paperWidth: row.paperWidth,
+                        locationName: row.locationName, customerName: row.customerName,
+                        phone: row.phone, machineNumber: row.machineNumber,
+                        employeeName: row.employeeName, points: row.points,
+                        checkInDate: row.checkInDate, assignedAt: row.assignedAt
+                    }))
+                } catch (printError) {
+                    console.error('Receipt data unavailable after assignment:', printError)
+                }
+                return res.status(200).json({ success: true,
+                    message: 'Machine assigned successfully!', code: 20000,
+                    data: { receipts: printReceipts } })
             } catch (error) {
                 try { await client.query('ROLLBACK') } catch {}
                 console.error('Save assigning error:', error)
@@ -2679,6 +2911,113 @@ module.exports = function (io) {
     // ============================================================
     // Return Router
     // ============================================================
+
+
+    // ============================================================
+    // RECEIPT SETTINGS (location-specific, empty by default)
+    // ============================================================
+    const receiptFieldKeys = new Set(['customer','phone','machine','points','employee','checkin'])
+    const receiptPermissions = requireModuleAccess('settings')
+    const validateReceiptLocation = requireCustomerUploadLocation
+
+    router.get('/receipt-settings', receiptPermissions, validateReceiptLocation, async (req, res) => {
+        try {
+            const locationid = Number(req.query.locationid)
+            const result = await pool.query(`
+                SELECT r."ID" AS id, r."Name" AS name, r."IsEnabled" AS enabled,
+                       r."Fields" AS fields, r."Footer" AS footer,
+                       r."PaperWidth" AS "paperWidth", r."PrintOrder" AS "printOrder",
+                       l.name AS "locationName"
+                FROM "MachineReceiptSettings" r
+                JOIN "Locations" l ON l."ID"=r."LocationId"
+                WHERE r."LocationId"=$1
+                ORDER BY r."PrintOrder", r."ID"`, [locationid])
+            const location = await pool.query('SELECT name FROM "Locations" WHERE "ID"=$1', [locationid])
+            return res.json({ success: true, code: 20000, data: result.rows,
+                locationName: location.rows[0]?.name || '' })
+        } catch (error) {
+            console.error('Load receipt settings:', error)
+            return res.status(500).json({ success: false, message: 'Unable to load receipt settings.', code: 50000 })
+        }
+    })
+
+    router.post('/receipt-settings', receiptPermissions, validateReceiptLocation, async (req, res) => {
+        const locationid = Number(req.body.locationid)
+        const id = req.body.id == null ? null : Number(req.body.id)
+        const name = String(req.body.name || '').trim()
+        const enabled = req.body.enabled === true
+        const fields = req.body.fields
+        const footer = String(req.body.footer ?? '').trim()
+        const paperWidth = Number(req.body.paperWidth)
+        if (!Number.isSafeInteger(locationid) || locationid <= 0 ||
+            (id !== null && (!Number.isSafeInteger(id) || id <= 0)) ||
+            !name || name.length > 80 || footer.length > 200 ||
+            !Array.isArray(fields) || fields.length === 0 ||
+            fields.length !== new Set(fields).size ||
+            !fields.every(f => receiptFieldKeys.has(f)) ||
+            ![58,80].includes(paperWidth)) {
+            return res.status(400).json({ success: false, code: 40000, message: 'Invalid receipt name, fields, footer or paper size.' })
+        }
+        try {
+            let result
+            if (id === null) {
+                result = await pool.query(`
+                    INSERT INTO "MachineReceiptSettings"
+                    ("LocationId","Name","IsEnabled","Fields","Footer","PaperWidth","PrintOrder")
+                    VALUES ($1,$2,$3,$4::jsonb,$5,$6,
+                        COALESCE((SELECT MAX("PrintOrder")+1 FROM "MachineReceiptSettings" WHERE "LocationId"=$1),1))
+                    RETURNING "ID" AS id`, [locationid,name,enabled,JSON.stringify(fields),footer,paperWidth])
+            } else {
+                result = await pool.query(`
+                    UPDATE "MachineReceiptSettings" SET "Name"=$3,"IsEnabled"=$4,
+                        "Fields"=$5::jsonb,"Footer"=$6,"PaperWidth"=$7,"UpdatedAt"=NOW()
+                    WHERE "ID"=$1 AND "LocationId"=$2 RETURNING "ID" AS id`,
+                    [id,locationid,name,enabled,JSON.stringify(fields),footer,paperWidth])
+                if (!result.rowCount) return res.status(404).json({ success:false,code:40400,message:'Receipt not found at selected location.' })
+            }
+            return res.json({success:true, code:20000, data:result.rows[0]})
+        } catch (error) {
+            if (error.code === '23505') return res.status(409).json({success:false,code:40900,message:'A receipt with this name already exists at this location.'})
+            console.error('Save receipt setting:', error)
+            return res.status(500).json({success:false,code:50000,message:'Unable to save receipt setting.'})
+        }
+    })
+
+    router.delete('/receipt-settings/:id', receiptPermissions, validateReceiptLocation, async (req,res) => {
+        const id=Number(req.params.id), locationid=Number(req.query.locationid)
+        if (!Number.isSafeInteger(id)||id<=0) return res.status(400).json({success:false,code:40000,message:'Invalid receipt ID.'})
+        try {
+            const result=await pool.query('DELETE FROM "MachineReceiptSettings" WHERE "ID"=$1 AND "LocationId"=$2 RETURNING "ID"',[id,locationid])
+            if (!result.rowCount) return res.status(404).json({success:false,code:40400,message:'Receipt not found.'})
+            return res.json({success:true,code:20000})
+        } catch(error) {
+            console.error('Delete receipt setting:',error)
+            return res.status(500).json({success:false,code:50000,message:'Unable to delete receipt.'})
+        }
+    })
+
+    router.put('/receipt-settings/order', receiptPermissions, validateReceiptLocation, async (req,res) => {
+        const locationid=Number(req.body.locationid), ids=req.body.orderedIds
+        if (!Number.isSafeInteger(locationid)||locationid<=0||!Array.isArray(ids)||
+            ids.length>100||ids.some(id=>!Number.isSafeInteger(id)||id<=0)||new Set(ids).size!==ids.length)
+            return res.status(400).json({success:false,code:40000,message:'Invalid receipt order.'})
+        const client=await pool.connect()
+        try {
+            await client.query('BEGIN')
+            const existing=await client.query('SELECT "ID" FROM "MachineReceiptSettings" WHERE "LocationId"=$1 FOR UPDATE',[locationid])
+            if (existing.rowCount!==ids.length || existing.rows.some(row=>!ids.includes(Number(row.ID)))) {
+                await client.query('ROLLBACK')
+                return res.status(409).json({success:false,code:40900,message:'Receipt list changed. Refresh and try again.'})
+            }
+            for(let i=0;i<ids.length;i++) await client.query('UPDATE "MachineReceiptSettings" SET "PrintOrder"=$3,"UpdatedAt"=NOW() WHERE "ID"=$1 AND "LocationId"=$2',[ids[i],locationid,i+1])
+            await client.query('COMMIT')
+            return res.json({success:true,code:20000})
+        } catch(error) {
+            try{await client.query('ROLLBACK')}catch(_){}
+            console.error('Reorder receipt settings:',error)
+            return res.status(500).json({success:false,code:50000,message:'Unable to reorder receipts.'})
+        } finally {client.release()}
+    })
 
     return router
 }

@@ -865,4 +865,54 @@ router.patch(
     }
 )
 
+// ============================================================
+// RESET COMPANY USER PASSWORD — SYSTEM ADMIN ONLY
+// Passwords are never returned to clients or stored in logs.
+// ============================================================
+router.post('/:companyId/users/:userId/reset-password', authenticate, requireSystemAdmin, async (req, res) => {
+    const companyId = Number(req.params.companyId)
+    const userId = Number(req.params.userId)
+    const newPassword = req.body?.newPassword
+    if (![companyId, userId].every(id => Number.isSafeInteger(id) && id > 0) ||
+        typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+        return res.status(400).json({ success: false, code: 40000,
+            message: 'Valid company, user, and new password (8–128 characters) are required.' })
+    }
+    const client = await pool.connect()
+    try {
+        await client.query('BEGIN')
+        // Never allow a System Admin account to be changed using a company-user route.
+        const account = await client.query(`
+            SELECT u."ID" FROM "Users" u
+            JOIN "Locations" l ON l."ID" = u."LocationId"
+            JOIN "Roles" r ON r."ID" = u."RoleId"
+            WHERE u."ID"=$1 AND l."CompanyId"=$2
+              AND LOWER(r."Name") <> 'system admin'
+            FOR UPDATE OF u
+        `, [userId, companyId])
+        if (!account.rowCount) {
+            await client.query('ROLLBACK')
+            return res.status(404).json({ success: false, code: 40400,
+                message: 'User not found in this company.' })
+        }
+        const hash = await bcrypt.hash(newPassword, 10)
+        await client.query(`
+            UPDATE "Users" SET "Password"=$1, "token"=NULL,
+                "TokenExpiresAt"=NULL, "DateUpdated"=NOW()
+            WHERE "ID"=$2
+        `, [hash, userId])
+        await client.query('DELETE FROM "UserSessions" WHERE "UserId"=$1', [userId])
+        await client.query('COMMIT')
+        console.info('Company user password reset', { actorId: req.authUser?.id, companyId, userId })
+        return res.json({ success: true, code: 20000,
+            message: 'Password reset successfully. Existing sessions have been revoked.' })
+    } catch (error) {
+        await client.query('ROLLBACK').catch(() => {})
+        console.error('Company password reset failed:', error)
+        return res.status(500).json({ success: false, code: 50000, message: 'Unable to reset password.' })
+    } finally {
+        client.release()
+    }
+})
+
 module.exports = router

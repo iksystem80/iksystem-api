@@ -4,6 +4,8 @@ const cloudinary = require('../config/cloudinary')
 // Callers handle image validation and optional optimization first.
 // A future VM backend can replace these two functions without changing routes.
 const provider = (process.env.IMAGE_STORAGE_PROVIDER || 'cloudinary').trim().toLowerCase()
+// Allow slower local connections enough time to finish a Cloudinary upload.
+const UPLOAD_TIMEOUT_MS = 120000
 if (provider !== 'cloudinary') {
   throw new Error(`Unsupported IMAGE_STORAGE_PROVIDER: ${provider}`)
 }
@@ -23,7 +25,7 @@ function uploadBuffer(buffer, { folder } = {}) {
 
   return new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
-      { folder, resource_type: 'image' },
+      { folder, resource_type: 'image', timeout: UPLOAD_TIMEOUT_MS },
       (error, result) => error ? reject(error) : resolve(result)
     )
     stream.on('error', reject)
@@ -39,7 +41,8 @@ function uploadDataUrl(dataUrl, { folder } = {}) {
 
   return cloudinary.uploader.upload(dataUrl, {
     folder,
-    resource_type: 'image'
+    resource_type: 'image',
+    timeout: UPLOAD_TIMEOUT_MS
   })
 }
 
